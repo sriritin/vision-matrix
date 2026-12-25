@@ -1,0 +1,26 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Local dependencies and caches
+.venv/
+node_modules/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Build output
+dist/
+
+# Local data and private uploads
+visionmatrix.db
+storage/uploads/*
+storage/outputs/*
+
+# Keep storage directory markers
+!storage/.gitkeep
+!storage/uploads/
+!storage/uploads/.gitkeep
+!storage/outputs/
+!storage/outputs/.gitkeep

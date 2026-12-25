@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>VisionMatrix 4.0</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="brand-mark"><span></span><span></span><span></span><span></span></div>
+      <div><strong>VISIONMATRIX</strong><small>RESEARCH PLATFORM 4.0</small></div>
+    </div>
+    <nav id="nav">
+      <button class="nav-item active" data-page="dashboard"><span>01</span><b>Dashboard</b></button>
+      <button class="nav-item" data-page="restoration"><span>02</span><b>Restoration Studio</b></button>
+      <button class="nav-item" data-page="compression"><span>03</span><b>Compression Studio</b></button>
+      <button class="nav-item" data-page="reconstruction"><span>04</span><b>Reconstruction</b></button>
+      <button class="nav-item" data-page="ai"><span>05</span><b>AI Enhancement</b></button>
+      <button class="nav-item" data-page="intelligence"><span>06</span><b>Image Intelligence</b></button>
+      <button class="nav-item" data-page="degradation"><span>07</span><b>Degradation Simulator</b></button>
+      <button class="nav-item" data-page="autopsy"><span>08</span><b>Algorithm Autopsy</b></button>
+      <button class="nav-item" data-page="frontier"><span>09</span><b>Quality Frontier</b></button>
+      <button class="nav-item" data-page="svd"><span>10</span><b>Advanced SVD Lab</b></button>
+      <button class="nav-item" data-page="playground"><span>11</span><b>Algorithm Playground</b></button>
+      <button class="nav-item" data-page="datasets"><span>12</span><b>Dataset Manager</b></button>
+      <button class="nav-item" data-page="benchmark"><span>13</span><b>Benchmark Center</b></button>
+      <button class="nav-item" data-page="math"><span>14</span><b>Mathematical Lab</b></button>
+      <button class="nav-item" data-page="history"><span>15</span><b>Experiment History</b></button>
+      <button class="nav-item" data-page="reports"><span>16</span><b>Report Generator</b></button>
+      <button class="nav-item" data-page="settings"><span>17</span><b>Settings</b></button>
+    </nav>
+    <button class="collapse-button" id="collapseButton" title="Collapse sidebar">‹</button>
+  </aside>
+
+  <main class="app-main">
+    <header class="topbar">
+      <div>
+        <button class="mobile-menu" id="mobileMenu">☰</button>
+        <span class="breadcrumb" id="breadcrumb">WORKSPACE / DASHBOARD</span>
+      </div>
+      <div class="top-actions">
+        <button id="themeButton" title="Toggle theme">◐</button>
+        <div class="system-status"><span></span><b id="apiStatus">CHECKING API</b></div>
+      </div>
+    </header>
+    <section class="page" id="page"></section>
+  </main>
+
+  <div class="toast" id="toast" hidden></div>
+  <script src="runtime-config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
