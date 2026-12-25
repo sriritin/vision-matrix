@@ -8,18 +8,18 @@ Audit date: 2026-12-25
 - Backend: FastAPI/Uvicorn in `backend/main.py`.
 - Database: SQLite file `visionmatrix.db`.
 - Storage: local `storage/uploads` and `storage/outputs`.
-- Git: no `.git` directory exists in the workspace.
-- No existing Vercel/Render/GitHub deployment configuration.
+- Git: local repository initialized at commit `8b1b928`; no remotes configured.
+- Static Vercel and Render configuration are prepared locally.
 
 ## Blockers and decisions
 
 1. The requested Vercel React/Vite assumption does not match the actual static frontend. Static Vercel configuration with a small build script is prepared instead.
-2. `app.js` uses a hardcoded localhost API URL.
-3. Backend CORS is unrestricted.
+2. Production API URL requires `VITE_API_BASE_URL` to be set by Vercel; an unset value falls back to local development.
+3. Backend CORS is configurable and production allowlists are required.
 4. Backend storage and SQLite are filesystem-local.
 5. Render/ephemeral filesystem storage is not appropriate for durable uploads/results.
-6. PostgreSQL support is not yet implemented.
-7. No Git repository/remotes exist locally.
+6. PostgreSQL URL support is present, but no provisioned database or migration has been performed.
+7. No GitHub remote is configured.
 8. External deployment URLs/accounts cannot be verified without authentication and account access.
 
 ## Prepared local configuration
