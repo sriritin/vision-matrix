@@ -42,15 +42,18 @@ Last verified: 2026-12-25
 
 ## Repository authentication checkpoint
 
-`origin` is configured to `https://github.com/sriritin/vision-matrix.git`. The next action requires authentication in the GitHub CLI or Git Credential Manager. No passwords or access tokens should be supplied in chat.
+GitHub CLI 2.108.0 was installed officially via winget. A browser/device authorization flow was initiated for `github.com`, but independent `gh auth status` verification reports that no GitHub host is authenticated. Authentication status is therefore **not verified**.
+
+`origin` is configured to `https://github.com/sriritin/vision-matrix.git`, subject to user confirmation and verified account/repository permissions.
 
 ## External action required
 
-Authenticate GitHub in an interactive terminal using GitHub CLI or Git Credential Manager, for example:
+Complete GitHub authorization in an interactive terminal using GitHub CLI, for example:
 
-1. Install GitHub CLI if needed.
-2. Run `gh auth login`.
-3. Follow the browser/device authorization flow.
-4. Run `gh auth status` and `git push -u origin main`.
+1. Run `gh auth login --hostname github.com --git-protocol https --web`.
+2. Complete the official browser/device authorization flow.
+3. Run `gh auth status`.
+4. Confirm `github.com` is logged in before any push.
+5. Run `gh repo view sriritin/vision-matrix` to verify repository access and account permissions.
 
-Do not paste passwords or access tokens into chat. No push or external deployment action should proceed until GitHub authentication is available and approved in the interactive environment.
+Do not paste passwords or access tokens into chat. No push or external deployment action should proceed until independent CLI authentication and repository access are verified.
