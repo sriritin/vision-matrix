@@ -6,7 +6,7 @@ Last verified: 2026-12-25
 
 - Branch: `main`
 - HEAD: `8b1b928` — `Prepare VisionMatrix for hosted deployment`
-- Remotes: none
+- Remotes: `origin=https://github.com/sriritin/vision-matrix.git`
 - Working tree: clean before this status audit update
 
 ## Completed local steps
@@ -34,16 +34,23 @@ Last verified: 2026-12-25
 
 ## Remaining blockers
 
-1. Exact GitHub repository remote is not known and must not be invented.
-2. GitHub/Vercel/Render authentication and account access are unavailable in this session.
+1. The exact GitHub repository remote is configured by user authorization.
+2. GitHub credentials are unavailable in this non-interactive session; normal push was attempted and stopped on missing username/credential authentication.
 3. Production PostgreSQL and durable image/object storage have not been provisioned.
 4. Vercel must receive `VITE_API_BASE_URL`; Render must receive `DATABASE_URL`, `CORS_ORIGINS`, `ENVIRONMENT`, and storage settings.
 5. Live website/backend verification cannot occur until external services are created and deployed.
 
 ## Repository authentication checkpoint
 
-When repository authentication is available, provide or select the exact GitHub repository remote. The next action is to add that remote and obtain approval before pushing. No passwords or access tokens should be supplied in chat.
+`origin` is configured to `https://github.com/sriritin/vision-matrix.git`. The next action requires authentication in the GitHub CLI or Git Credential Manager. No passwords or access tokens should be supplied in chat.
 
 ## External action required
 
-No external deployment action should proceed until the exact repository is selected and account authorization is available.
+Authenticate GitHub in an interactive terminal using GitHub CLI or Git Credential Manager, for example:
+
+1. Install GitHub CLI if needed.
+2. Run `gh auth login`.
+3. Follow the browser/device authorization flow.
+4. Run `gh auth status` and `git push -u origin main`.
+
+Do not paste passwords or access tokens into chat. No push or external deployment action should proceed until GitHub authentication is available and approved in the interactive environment.
