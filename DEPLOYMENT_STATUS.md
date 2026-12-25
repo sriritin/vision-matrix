@@ -42,7 +42,7 @@ Last verified: 2026-12-25
 
 ## Repository authentication checkpoint
 
-GitHub CLI 2.108.0 was installed officially via winget. A browser/device authorization flow was initiated for `github.com`, but independent `gh auth status` verification reports that no GitHub host is authenticated. Authentication status is therefore **not verified**.
+GitHub CLI 2.108.0 was installed officially via winget. Browser/device authorization was initiated for `github.com`. Independent `gh auth status` verification was run again after user confirmation and reports that no GitHub host is authenticated. Authentication status is therefore **not verified**; the user's confirmation does not change this CLI result.
 
 `origin` is configured to `https://github.com/sriritin/vision-matrix.git`, subject to user confirmation and verified account/repository permissions.
 
