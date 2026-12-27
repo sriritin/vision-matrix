@@ -1,0 +1,13 @@
+# Vercel hosts only the static frontend. The API runs on Render.
+backend/
+migrations/
+tests/
+docs/
+alembic.ini
+requirements.txt
+render.yaml
+.env.example
+*.md
+storage/
+visionmatrix.db
+.venv/

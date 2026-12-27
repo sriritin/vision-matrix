@@ -1,59 +1,65 @@
 # VisionMatrix Deployment Status
 
-Last verified: 2026-12-25
+Last verified: 2026-12-27
 
-## Repository checkpoint
+## Live URLs
 
-- Branch: `main`
-- HEAD: `8b1b928` — `Prepare VisionMatrix for hosted deployment`
-- Remotes: `origin=https://github.com/sriritin/vision-matrix.git`
-- Working tree: clean before this status audit update
-
-## Completed local steps
-
-- [x] Inspected existing deployment audit and configuration.
-- [x] Confirmed local Git repository, branch, and commit history.
-- [x] Confirmed `.gitignore` excludes `.env`, local database, virtual environment, uploads, and outputs.
-- [x] Confirmed frontend static production build succeeds.
-- [x] Confirmed backend declared dependencies import and `pip check` passes after installing `psycopg`.
-- [x] Confirmed backend startup configuration and local `/health`.
-- [x] Confirmed production API runtime configuration mechanism exists.
-- [x] Confirmed PostgreSQL URL handling exists in backend.
-
-## Configuration status
-
-| Item | Status |
+| Item | URL |
 |---|---|
-| Frontend build | Ready locally |
-| Vercel configuration | Prepared; `VITE_API_BASE_URL` must be set to deployed HTTPS backend |
-| Render configuration | Prepared; account/service and environment variables not provisioned |
-| GitHub | Blocked: no remote and no authenticated account/repository selection |
-| PostgreSQL | Blocked: no provisioned database or live migration |
-| Persistent file storage | Blocked: Render filesystem alone is not durable; provider disk/object storage setup required |
-| External deployment | Not attempted or claimed |
+| Website (Vercel) | https://visionmatrix.vercel.app |
+| Backend API (Render) | https://visionmatrix-api-wuyo.onrender.com |
+| Health check | https://visionmatrix-api-wuyo.onrender.com/health |
+| API docs (Swagger) | https://visionmatrix-api-wuyo.onrender.com/docs |
+| GitHub repository | https://github.com/sriritin/vision-matrix |
+| Render dashboard (service) | https://dashboard.render.com/web/srv-dcoco6sipgvc73f20430 |
+| Render dashboard (blueprint) | https://dashboard.render.com/blueprint/exs-dcocnhivcj2c7383legg |
 
-## Remaining blockers
+## Deployment state
 
-1. The exact GitHub repository remote is configured by user authorization.
-2. GitHub credentials are unavailable in this non-interactive session; normal push was attempted and stopped on missing username/credential authentication.
-3. Production PostgreSQL and durable image/object storage have not been provisioned.
-4. Vercel must receive `VITE_API_BASE_URL`; Render must receive `DATABASE_URL`, `CORS_ORIGINS`, `ENVIRONMENT`, and storage settings.
-5. Live website/backend verification cannot occur until external services are created and deployed.
+- GitHub: `main` branch pushed; HEAD is the latest commit in this repository.
+- Vercel: static frontend at `https://visionmatrix.vercel.app`, connected to the GitHub repository. Production env var `VITE_API_BASE_URL=https://visionmatrix-api-wuyo.onrender.com`; the build writes it to `runtime-config.js`.
+- Render: Blueprint `visionmatrix` applied from `render.yaml`. It created:
+  - Web service `visionmatrix-api-wuyo` (free plan, Oregon), build `pip install -r requirements.txt`, start `alembic upgrade head && uvicorn backend.main:app --host 0.0.0.0 --port $PORT`.
+  - Postgres `visionmatrix-db-wuyo` (free plan), connected to the service through `DATABASE_URL` (`fromDatabase`).
+- Database: PostgreSQL with Alembic migrations `0001_experiments` and `0002_stored_files`.
+- Image storage: `STORAGE_BACKEND=auto` with a Postgres `DATABASE_URL` selects database-backed storage (`stored_files` table), so result images survive restarts and redeploys. S3-compatible storage is still supported: set `S3_BUCKET` and related variables to use a bucket instead.
+- CORS: `CORS_ORIGIN_REGEX=https://.*\.vercel\.app` allows the Vercel site and preview URLs.
 
-## Repository authentication checkpoint
+## Environment variables
 
-GitHub CLI 2.108.0 was installed officially via winget. Browser/device authorization was initiated for `github.com`. Independent `gh auth status` verification was run again after user confirmation and reports that no GitHub host is authenticated. Authentication status is therefore **not verified**; the user's confirmation does not change this CLI result.
+| Service | Variable | Value / source |
+|---|---|---|
+| Render | `DATABASE_URL` | From Render Postgres `visionmatrix-db-wuyo` |
+| Render | `ENVIRONMENT` | `production` |
+| Render | `PYTHON_VERSION` | `3.12.10` |
+| Render | `CORS_ORIGIN_REGEX` | `https://.*\.vercel\.app` |
+| Render | `STORAGE_BACKEND` | `auto` |
+| Render | `STORAGE_PATH` | `./storage` |
+| Render | `MAX_UPLOAD_SIZE` | `26214400` (25 MB) |
+| Render (optional) | `S3_BUCKET`, `S3_ENDPOINT_URL`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_PREFIX` | Set in the Render dashboard to use object storage |
+| Vercel | `VITE_API_BASE_URL` | `https://visionmatrix-api-wuyo.onrender.com` (production, config type) |
 
-`origin` is configured to `https://github.com/sriritin/vision-matrix.git`, subject to user confirmation and verified account/repository permissions.
+Local development uses `.env.example` as the template. Never commit real values or `.env`.
 
-## External action required
+## Verification (public URLs, 2026-12-27)
 
-Complete GitHub authorization in an interactive terminal using GitHub CLI, for example:
+- `GET /health` returns `200`: `status=ok`, `database=connected`, `storage=ready`, `storage_backend=db`, `environment=production`.
+- CORS allows `https://visionmatrix.vercel.app`, allows preflight `POST /api/svd`, and sends no allow-origin header for other origins.
+- Upload and analyze: PNG and JPG accepted; plain text, corrupt PNG, and empty file rejected with `400`.
+- SVD grayscale and RGB: metrics (MSE, PSNR, SSIM, compression ratio), singular-value preview, and PNG download verified.
+- Rank comparison (`/api/svd/compare`, ranks `5,20`): both results downloadable; more than 8 ranks rejected with `422`.
+- Restoration, depixelize, degrade, autopsy, and frontier endpoints return `200`.
+- Experiments list, dashboard, delete experiment, and `404` after delete verified.
+- Frontend: `/`, `/runtime-config.js` (contains the Render URL, `no-store`), `/app.js`, and `/styles.css` return `200` with `X-Content-Type-Options: nosniff`.
+- Total: 41 public checks, 0 failures. Test records were deleted after the run.
 
-1. Run `gh auth login --hostname github.com --git-protocol https --web`.
-2. Complete the official browser/device authorization flow.
-3. Run `gh auth status`.
-4. Confirm `github.com` is logged in before any push.
-5. Run `gh repo view sriritin/vision-matrix` to verify repository access and account permissions.
+## Notes and limits
 
-Do not paste passwords or access tokens into chat. No push or external deployment action should proceed until independent CLI authentication and repository access are verified.
+- Render free web services sleep after inactivity; the first request after a pause can take some seconds.
+- The Render free Postgres instance has Render-side limits; check the Render dashboard for its status and expiry. For long-term or larger use, upgrade the database or point `DATABASE_URL` to another PostgreSQL provider.
+- For large image volume or object storage, set the S3 variables in Render.
+- To use a custom domain, set `CORS_ORIGINS=https://your-domain` on Render and update `VITE_API_BASE_URL` if the API domain changes.
+
+## Remaining user actions
+
+None required for the public app to work. Optional: custom domain, S3 bucket, paid database plan.

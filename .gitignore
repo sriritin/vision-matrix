@@ -12,6 +12,7 @@ __pycache__/
 
 # Build output
 dist/
+.vercel/
 
 # Local data and private uploads
 visionmatrix.db
