@@ -1,7 +1,7 @@
 import os
 from pathlib import Path
 
-from sqlalchemy import Column, Float, Integer, String, Text, create_engine
+from sqlalchemy import Column, Float, Integer, LargeBinary, String, Text, create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,6 +46,16 @@ class Experiment(Base):
     ssim = Column(Float, nullable=True)
     source_path = Column(Text)
     output_path = Column(Text)
+    created_at = Column(Float)
+
+
+class StoredFile(Base):
+    """Result images kept in the database when no bucket or persistent disk is configured."""
+
+    __tablename__ = "stored_files"
+    key = Column(String(255), primary_key=True)
+    data = Column(LargeBinary, nullable=False)
+    size = Column(Integer)
     created_at = Column(Float)
 
 

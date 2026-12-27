@@ -17,7 +17,7 @@ from scipy import signal
 from skimage.metrics import peak_signal_noise_ratio, structural_similarity
 from sqlalchemy import text
 
-from backend.database import Base, Experiment, Session, database_url, engine, normalize_database_url  # noqa: F401
+from backend.database import Base, Experiment, Session, StoredFile, database_url, engine, normalize_database_url  # noqa: F401
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("visionmatrix")
@@ -116,8 +116,51 @@ class S3Storage:
             return False
 
 
+class DbStorage:
+    """Database-backed storage. Keeps result images across restarts on hosts without a disk."""
+
+    name = "db"
+
+    def save(self, key: str, data: bytes) -> None:
+        with Session() as session:
+            record = session.get(StoredFile, key)
+            if record is None:
+                record = StoredFile(key=key)
+                session.add(record)
+            record.data = data
+            record.size = len(data)
+            record.created_at = time.time()
+            session.commit()
+
+    def read(self, key: str) -> bytes | None:
+        with Session() as session:
+            record = session.get(StoredFile, key)
+            return bytes(record.data) if record is not None else None
+
+    def delete(self, key: str) -> None:
+        with Session() as session:
+            record = session.get(StoredFile, key)
+            if record is not None:
+                session.delete(record)
+                session.commit()
+
+    def ready(self) -> bool:
+        try:
+            with engine.connect() as connection:
+                connection.execute(text("SELECT key FROM stored_files LIMIT 1"))
+            return True
+        except Exception:
+            logger.exception("Database storage health check failed")
+            return False
+
+
 S3_BUCKET = os.getenv("S3_BUCKET", "").strip()
-if S3_BUCKET:
+STORAGE_MODE = os.getenv("STORAGE_BACKEND", "auto").strip().lower()
+if STORAGE_MODE not in {"auto", "local", "db", "s3"}:
+    logger.warning("Unknown STORAGE_BACKEND=%r; falling back to auto", STORAGE_MODE)
+    STORAGE_MODE = "auto"
+
+if STORAGE_MODE in {"auto", "s3"} and S3_BUCKET:
     try:
         STORAGE_BACKEND = S3Storage(
             bucket=S3_BUCKET,
@@ -128,10 +171,21 @@ if S3_BUCKET:
             secret_key=os.getenv("S3_SECRET_ACCESS_KEY", "").strip(),
         )
     except Exception:
-        logger.exception("S3 storage could not be configured; using local storage")
-        STORAGE_BACKEND = LocalStorage(STORAGE)
+        logger.exception("S3 storage could not be configured")
+        STORAGE_BACKEND = None
+elif STORAGE_MODE == "s3":
+    logger.warning("STORAGE_BACKEND=s3 but S3_BUCKET is not set")
+    STORAGE_BACKEND = None
 else:
-    STORAGE_BACKEND = LocalStorage(STORAGE)
+    STORAGE_BACKEND = None
+
+if STORAGE_BACKEND is None:
+    if STORAGE_MODE == "local":
+        STORAGE_BACKEND = LocalStorage(STORAGE)
+    elif STORAGE_MODE == "db" or not database_url.startswith("sqlite"):
+        STORAGE_BACKEND = DbStorage()
+    else:
+        STORAGE_BACKEND = LocalStorage(STORAGE)
 
 
 def init_db() -> None:

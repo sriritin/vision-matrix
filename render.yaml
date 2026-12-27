@@ -13,26 +13,24 @@ services:
         value: "3.12.10"
       - key: ENVIRONMENT
         value: production
+      # Render Postgres created below provides this connection string.
       - key: DATABASE_URL
-        sync: false
-      - key: CORS_ORIGINS
-        sync: false
+        fromDatabase:
+          name: visionmatrix-db
+          property: connectionString
+      # Any *.vercel.app frontend origin is allowed. Set CORS_ORIGINS for a custom domain.
       - key: CORS_ORIGIN_REGEX
         value: "https://.*\\.vercel\\.app"
       - key: STORAGE_PATH
         value: ./storage
       - key: MAX_UPLOAD_SIZE
         value: "26214400"
-      # Durable object storage (optional). Set these to keep images across deploys on the free plan.
-      - key: S3_BUCKET
-        sync: false
-      - key: S3_ENDPOINT_URL
-        sync: false
-      - key: S3_REGION
-        sync: false
-      - key: S3_ACCESS_KEY_ID
-        sync: false
-      - key: S3_SECRET_ACCESS_KEY
-        sync: false
-      - key: S3_PREFIX
-        value: visionmatrix
+      # auto: S3 when S3_BUCKET is set, otherwise the database on PostgreSQL, otherwise local disk.
+      - key: STORAGE_BACKEND
+        value: auto
+
+databases:
+  - name: visionmatrix-db
+    plan: free
+    databaseName: visionmatrix
+    user: visionmatrix
