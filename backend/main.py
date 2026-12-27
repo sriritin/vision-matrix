@@ -1,97 +1,255 @@
 import io
 import json
+import logging
 import os
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
-from PIL import Image, ImageEnhance
+from fastapi.responses import JSONResponse, Response
+from PIL import Image
 from scipy import signal
 from skimage.metrics import peak_signal_noise_ratio, structural_similarity
-from sqlalchemy import Column, Float, Integer, String, Text, create_engine
-from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy import text
 
+from backend.database import Base, Experiment, Session, database_url, engine, normalize_database_url  # noqa: F401
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+logger = logging.getLogger("visionmatrix")
 
 ROOT = Path(__file__).resolve().parent.parent
+ENVIRONMENT = os.getenv("ENVIRONMENT", "local").strip().lower()
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_SIZE", str(25 * 1024 * 1024)))
+MAX_DECODED_PIXELS = int(os.getenv("MAX_IMAGE_PIXELS", "50000000"))
+ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp"}
+ALLOWED_IMAGE_FORMATS = {"JPEG", "PNG", "WEBP"}
+
 configured_storage = os.getenv("STORAGE_PATH")
 STORAGE = Path(configured_storage) if configured_storage else ROOT / "storage"
 if not STORAGE.is_absolute():
     STORAGE = ROOT / STORAGE
 UPLOADS = STORAGE / "uploads"
 OUTPUTS = STORAGE / "outputs"
-STORAGE.mkdir(exist_ok=True)
-UPLOADS.mkdir(exist_ok=True)
-OUTPUTS.mkdir(exist_ok=True)
-
-database_url = os.getenv("DATABASE_URL", f"sqlite:///{ROOT / 'visionmatrix.db'}")
-if database_url.startswith("postgres://"):
-    database_url = "postgresql://" + database_url[len("postgres://"):]
-if database_url.startswith("postgresql://") and "+psycopg" not in database_url:
-    database_url = database_url.replace("postgresql://", "postgresql+psycopg://", 1)
-engine_kwargs = {"connect_args": {"check_same_thread": False}} if database_url.startswith("sqlite") else {}
-engine = create_engine(database_url, **engine_kwargs)
-Base = declarative_base()
+UPLOADS.mkdir(parents=True, exist_ok=True)
+OUTPUTS.mkdir(parents=True, exist_ok=True)
 
 
-class Experiment(Base):
-    __tablename__ = "experiments"
-    id = Column(Integer, primary_key=True)
-    experiment_id = Column(String(64), unique=True, index=True)
-    operation = Column(String(64))
-    algorithm = Column(String(64))
-    parameters = Column(Text)
-    processing_time = Column(Float)
-    psnr = Column(Float, nullable=True)
-    ssim = Column(Float, nullable=True)
-    source_path = Column(Text)
-    output_path = Column(Text)
-    created_at = Column(Float)
+class LocalStorage:
+    """Local disk storage. Works for development and Render persistent disks."""
+
+    name = "local"
+
+    def __init__(self, base: Path):
+        self.base = base
+
+    def _path(self, key: str) -> Path:
+        return self.base / key
+
+    def save(self, key: str, data: bytes) -> None:
+        path = self._path(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def read(self, key: str) -> bytes | None:
+        path = self._path(key)
+        return path.read_bytes() if path.is_file() else None
+
+    def delete(self, key: str) -> None:
+        path = self._path(key)
+        if path.is_file():
+            path.unlink()
+
+    def ready(self) -> bool:
+        return UPLOADS.is_dir() and OUTPUTS.is_dir()
 
 
-Base.metadata.create_all(engine)
-Session = sessionmaker(bind=engine)
+class S3Storage:
+    """S3-compatible object storage (Cloudflare R2, AWS S3, Supabase, Tigris, MinIO)."""
 
-app = FastAPI(title="VisionMatrix 4.0", version="4.0")
-cors_origins = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "").split(",") if origin.strip()]
+    name = "s3"
+
+    def __init__(self, bucket: str, prefix: str, endpoint_url: str, region: str, access_key: str, secret_key: str):
+        import boto3
+
+        self.bucket = bucket
+        self.prefix = prefix.strip("/")
+        kwargs = {}
+        if endpoint_url:
+            kwargs["endpoint_url"] = endpoint_url
+        if region:
+            kwargs["region_name"] = region
+        if access_key and secret_key:
+            kwargs["aws_access_key_id"] = access_key
+            kwargs["aws_secret_access_key"] = secret_key
+        self.client = boto3.client("s3", **kwargs)
+
+    def _key(self, key: str) -> str:
+        return f"{self.prefix}/{key}" if self.prefix else key
+
+    def save(self, key: str, data: bytes) -> None:
+        self.client.put_object(Bucket=self.bucket, Key=self._key(key), Body=data, ContentType="image/png")
+
+    def read(self, key: str) -> bytes | None:
+        try:
+            response = self.client.get_object(Bucket=self.bucket, Key=self._key(key))
+            return response["Body"].read()
+        except Exception as exc:
+            status = getattr(exc, "response", {}).get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if status == 404:
+                return None
+            raise
+
+    def delete(self, key: str) -> None:
+        self.client.delete_object(Bucket=self.bucket, Key=self._key(key))
+
+    def ready(self) -> bool:
+        try:
+            self.client.list_objects_v2(Bucket=self.bucket, MaxKeys=1)
+            return True
+        except Exception:
+            logger.exception("Object storage health check failed")
+            return False
+
+
+S3_BUCKET = os.getenv("S3_BUCKET", "").strip()
+if S3_BUCKET:
+    try:
+        STORAGE_BACKEND = S3Storage(
+            bucket=S3_BUCKET,
+            prefix=os.getenv("S3_PREFIX", "visionmatrix"),
+            endpoint_url=os.getenv("S3_ENDPOINT_URL", "").strip(),
+            region=os.getenv("S3_REGION", "").strip(),
+            access_key=os.getenv("S3_ACCESS_KEY_ID", "").strip(),
+            secret_key=os.getenv("S3_SECRET_ACCESS_KEY", "").strip(),
+        )
+    except Exception:
+        logger.exception("S3 storage could not be configured; using local storage")
+        STORAGE_BACKEND = LocalStorage(STORAGE)
+else:
+    STORAGE_BACKEND = LocalStorage(STORAGE)
+
+
+def init_db() -> None:
+    try:
+        Base.metadata.create_all(engine)
+    except Exception:
+        logger.exception("Database schema initialization failed")
+
+
+def save_output_bytes(name: str, data: bytes) -> str:
+    key = f"outputs/{name}"
+    STORAGE_BACKEND.save(key, data)
+    return key
+
+
+def read_output(key_or_path: str) -> bytes | None:
+    value = str(key_or_path)
+    if value.startswith("outputs/"):
+        return STORAGE_BACKEND.read(value)
+    legacy = Path(value)
+    if legacy.is_file():
+        return legacy.read_bytes()
+    candidate = OUTPUTS / Path(value).name
+    return candidate.read_bytes() if candidate.is_file() else None
+
+
+def delete_output(key_or_path: str) -> None:
+    value = str(key_or_path)
+    if value.startswith("outputs/"):
+        STORAGE_BACKEND.delete(value)
+        return
+    legacy = Path(value)
+    if legacy.is_file():
+        legacy.unlink()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    yield
+    engine.dispose()
+
+
+app = FastAPI(title="VisionMatrix 4.0", version="4.0", lifespan=lifespan)
+
+cors_origins = [origin.strip().rstrip("/") for origin in os.getenv("CORS_ORIGINS", "").split(",") if origin.strip()]
+cors_origin_regex = os.getenv("CORS_ORIGIN_REGEX", "").strip() or None
+if not cors_origins and not cors_origin_regex:
+    if ENVIRONMENT == "production":
+        logger.warning("CORS_ORIGINS is not set; cross-origin browser requests will be blocked")
+    else:
+        cors_origins = ["http://localhost:5500", "http://127.0.0.1:5500"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=cors_origins or ["http://localhost:5500", "http://127.0.0.1:5500"],
+    allow_origins=cors_origins,
+    allow_origin_regex=cors_origin_regex,
     allow_credentials=bool(cors_origins),
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
+
+MAX_REQUEST_BYTES = MAX_UPLOAD_BYTES * 2 + 1024 * 1024
+
+
+@app.middleware("http")
+async def security_and_limits(request: Request, call_next):
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > MAX_REQUEST_BYTES:
+                return JSONResponse(status_code=413, content={"detail": "Request body is too large"})
+        except ValueError:
+            pass
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
 
 def read_upload(file: UploadFile) -> tuple[np.ndarray, str]:
-    allowed = {"image/jpeg", "image/png", "image/webp"}
-    if file.content_type not in allowed:
+    if (file.content_type or "").lower() not in ALLOWED_CONTENT_TYPES:
         raise HTTPException(400, "Only JPG, PNG and WebP images are supported")
-    content = file.file.read()
+    content = file.file.read(MAX_UPLOAD_BYTES + 1)
     if not content:
         raise HTTPException(400, "The uploaded file is empty")
-    if len(content) > 25 * 1024 * 1024:
-        raise HTTPException(413, "Maximum upload size is 25 MB")
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, f"Maximum upload size is {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
     try:
         with Image.open(io.BytesIO(content)) as opened:
-            if opened.width * opened.height > 50_000_000:
+            if opened.format not in ALLOWED_IMAGE_FORMATS:
+                raise HTTPException(400, "Only JPG, PNG and WebP images are supported")
+            if opened.width * opened.height > MAX_DECODED_PIXELS:
                 raise HTTPException(413, "Maximum decoded image size is 50 megapixels")
             pil = opened.convert("RGB")
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(400, "Corrupted or unsupported image") from exc
     image = cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
     return image, file.filename or "image"
 
 
-def save_image(image: np.ndarray, prefix: str) -> tuple[str, Path]:
+def save_image(image: np.ndarray, prefix: str) -> tuple[str, str]:
     experiment_id = uuid.uuid4().hex
-    path = OUTPUTS / f"{prefix}-{experiment_id}.png"
-    cv2.imwrite(str(path), image)
-    return experiment_id, path
+    success, buffer = cv2.imencode(".png", image)
+    if not success:
+        raise HTTPException(500, "Could not encode the output image")
+    key = save_output_bytes(f"{prefix}-{experiment_id}.png", buffer.tobytes())
+    return experiment_id, key
 
 
 def degrade_image(image: np.ndarray, kind: str, strength: float) -> np.ndarray:
@@ -139,7 +297,8 @@ def autopsy_image(reference: np.ndarray, processed: np.ndarray) -> dict:
     result["changed_pixel_percentage"] = float(np.mean(np.any(residual != 0, axis=2)) * 100)
     result["laplacian_variance"] = float(cv2.Laplacian(gray, cv2.CV_64F).var())
     result["mse"] = mse
-    result["psnr"] = float("inf") if mse == 0 else float(peak_signal_noise_ratio(reference, processed, data_range=255))
+    psnr_value = float("inf") if mse == 0 else float(peak_signal_noise_ratio(reference, processed, data_range=255))
+    result["psnr"] = psnr_value if np.isfinite(psnr_value) else None
     result["ssim"] = float(structural_similarity(
         cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY),
         cv2.cvtColor(processed, cv2.COLOR_BGR2GRAY),
@@ -172,45 +331,164 @@ def frontier_sweep(image: np.ndarray, algorithm: str, start: float, end: float, 
             0,
         )
         mse = float(np.mean((image.astype(np.float32) - output.astype(np.float32)) ** 2))
+        psnr_value = float("inf") if mse == 0 else float(peak_signal_noise_ratio(image, output, data_range=255))
         points.append({
             "parameter": round(float(strength), 10),
             "mse": mse,
-            "psnr": float("inf") if mse == 0 else float(peak_signal_noise_ratio(image, output, data_range=255)),
+            "psnr": psnr_value if np.isfinite(psnr_value) else None,
             "processing_time": time.perf_counter() - started,
         })
     return points
 
 
-def encode_png(image: np.ndarray) -> StreamingResponse:
-    rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-    pil = Image.fromarray(rgb)
-    buffer = io.BytesIO()
-    pil.save(buffer, format="PNG")
-    buffer.seek(0)
-    return StreamingResponse(buffer, media_type="image/png")
+def svd_storage_analysis(height: int, width: int, channels: int, k: int) -> dict:
+    """Storage cost of a rank-k SVD representation compared with the original matrix data."""
+    original_values = height * width * channels
+    compressed_values = k * (height + width + 1) * channels
+    ratio = original_values / compressed_values if compressed_values else 0.0
+    return {
+        "rank": k,
+        "original_values": original_values,
+        "compressed_values": compressed_values,
+        "compression_ratio": float(ratio),
+        "storage_saved_percentage": float(max(0.0, (1 - compressed_values / original_values) * 100)),
+    }
 
 
-@app.get("/api/health")
-def health():
-    database_status = "connected"
-    storage_status = "ready" if UPLOADS.is_dir() and OUTPUTS.is_dir() else "unavailable"
+def decompose_svd(image: np.ndarray, mode: str) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    if mode == "rgb":
+        return [
+            np.linalg.svd(image[:, :, channel].astype(np.float32), full_matrices=False)
+            for channel in range(3)
+        ]
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    return [np.linalg.svd(gray, full_matrices=False)]
+
+
+def reconstruct_svd(
+    image: np.ndarray,
+    k: int,
+    mode: str,
+    decomposition: list[tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None,
+) -> dict:
+    height, width = image.shape[:2]
+    max_rank = min(height, width)
+    k = max(1, min(int(k), max_rank))
+    if decomposition is None:
+        decomposition = decompose_svd(image, mode)
+
+    channels = 3 if mode == "rgb" else 1
+    singular_values: list[list[float]] = []
+    energy: list[float] = []
+    reconstructed = np.empty_like(image) if mode == "rgb" else None
+
+    for index, (u, s, vt) in enumerate(decomposition):
+        rank = min(k, len(s))
+        approximation = u[:, :rank] @ np.diag(s[:rank]) @ vt[:rank, :]
+        singular_values.append(s.tolist())
+        total_energy = float(np.sum(s ** 2))
+        energy.append(float(np.sum(s[:rank] ** 2) / total_energy) if total_energy else 0.0)
+        if mode == "rgb":
+            reconstructed[:, :, index] = np.clip(approximation, 0, 255)
+        else:
+            reconstructed = cv2.cvtColor(
+                np.clip(approximation, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR
+            )
+
+    if mode == "rgb":
+        reconstructed = np.clip(reconstructed, 0, 255).astype(np.uint8)
+
+    diff = image.astype(np.float32) - reconstructed.astype(np.float32)
+    mse = float(np.mean(diff ** 2))
+    frobenius_error = float(np.linalg.norm(diff))
+    raw_psnr = float("inf") if mse == 0 else float(peak_signal_noise_ratio(image, reconstructed, data_range=255))
+    ssim_value = float(structural_similarity(image, reconstructed, channel_axis=2, data_range=255))
+
+    return {
+        "k": k,
+        "mode": mode,
+        "reconstructed": reconstructed,
+        "energy_retention": energy,
+        "frobenius_error": frobenius_error,
+        "mse": mse,
+        "psnr": raw_psnr if np.isfinite(raw_psnr) else None,
+        "ssim": ssim_value,
+        "singular_values_preview": [values[:200] for values in singular_values],
+        "storage": svd_storage_analysis(height, width, channels, k),
+    }
+
+
+def record_experiment(
+    experiment_id: str,
+    operation: str,
+    algorithm: str,
+    parameters: dict,
+    processing_time: float,
+    source_path: str,
+    output_path: str,
+    psnr: float | None = None,
+    ssim: float | None = None,
+) -> None:
+    try:
+        with Session() as db:
+            db.add(Experiment(
+                experiment_id=experiment_id,
+                operation=operation,
+                algorithm=algorithm,
+                parameters=json.dumps(parameters),
+                processing_time=processing_time,
+                psnr=psnr,
+                ssim=ssim,
+                source_path=source_path,
+                output_path=output_path,
+                created_at=time.time(),
+            ))
+            db.commit()
+    except Exception:
+        logger.exception("Could not persist experiment %s", experiment_id)
+        raise HTTPException(503, "Database is unavailable")
+
+
+def png_response(data: bytes, experiment_id: str) -> Response:
+    return Response(
+        content=data,
+        media_type="image/png",
+        headers={"Content-Disposition": f'attachment; filename="{experiment_id}.png"'},
+    )
+
+
+def database_healthy() -> bool:
     try:
         with engine.connect() as connection:
-            connection.exec_driver_sql("SELECT 1")
+            connection.execute(text("SELECT 1"))
+        return True
     except Exception:
-        database_status = "unavailable"
+        logger.exception("Database health check failed")
+        return False
+
+
+def health_payload() -> dict:
+    database_status = "connected" if database_healthy() else "unavailable"
+    storage_status = "ready" if STORAGE_BACKEND.ready() else "unavailable"
     status = "ok" if database_status == "connected" and storage_status == "ready" else "degraded"
     return {
         "status": status,
         "database": database_status,
         "storage": storage_status,
+        "storage_backend": STORAGE_BACKEND.name,
         "engine": "opencv",
+        "environment": ENVIRONMENT,
     }
+
+
+@app.get("/api/health")
+def health():
+    return health_payload()
 
 
 @app.get("/health")
 def public_health():
-    return health()
+    return health_payload()
 
 
 @app.post("/api/analyze")
@@ -243,8 +521,6 @@ def depixelize_image(image: np.ndarray, scale: int, strength: float) -> np.ndarr
     height, width = image.shape[:2]
     prepared = image
     if strength > 0:
-        # Smooth block boundaries before enlargement so interpolation does not
-        # magnify them. Bilateral filtering limits damage to strong edges.
         smooth = cv2.bilateralFilter(
             image,
             d=5,
@@ -276,18 +552,15 @@ async def depixelize(
     experiment_id, path = save_image(output, "depixelized")
     elapsed = time.perf_counter() - started
 
-    with Session() as db:
-        db.add(Experiment(
-            experiment_id=experiment_id,
-            operation="depixelization",
-            algorithm="cubic upscale + bilateral artifact reduction",
-            parameters=json.dumps({"scale": scale, "strength": strength}),
-            processing_time=elapsed,
-            source_path=filename,
-            output_path=str(path),
-            created_at=time.time(),
-        ))
-        db.commit()
+    record_experiment(
+        experiment_id=experiment_id,
+        operation="depixelization",
+        algorithm="cubic upscale + bilateral artifact reduction",
+        parameters={"scale": scale, "strength": strength},
+        processing_time=elapsed,
+        source_path=filename,
+        output_path=path,
+    )
     return {
         "experiment_id": experiment_id,
         "processing_time": elapsed,
@@ -330,11 +603,12 @@ async def restoration(
         for channel in range(3):
             output[:, :, channel] = cv2.equalizeHist(image[:, :, channel])
     elif algorithm == "wiener":
-        kernel = np.ones((5, 5), np.float32) / 25
         output = np.empty_like(image)
         for channel in range(3):
             deconvolved = signal.wiener(image[:, :, channel], (5, 5))
-            output[:, :, channel] = np.clip(deconvolved * 255 if deconvolved.max() <= 1 else deconvolved, 0, 255).astype(np.uint8)
+            output[:, :, channel] = np.clip(
+                deconvolved * 255 if deconvolved.max() <= 1 else deconvolved, 0, 255
+            ).astype(np.uint8)
     else:
         kernel = int(max(3, round(strength * 3)))
         if kernel % 2 == 0:
@@ -344,18 +618,15 @@ async def restoration(
 
     experiment_id, path = save_image(output, "restoration")
     elapsed = time.perf_counter() - start
-    with Session() as db:
-        db.add(Experiment(
-            experiment_id=experiment_id,
-            operation="restoration",
-            algorithm=algorithm,
-            parameters=json.dumps({"strength": strength}),
-            processing_time=elapsed,
-            source_path=filename,
-            output_path=str(path),
-            created_at=time.time(),
-        ))
-        db.commit()
+    record_experiment(
+        experiment_id=experiment_id,
+        operation="restoration",
+        algorithm=algorithm,
+        parameters={"strength": strength},
+        processing_time=elapsed,
+        source_path=filename,
+        output_path=path,
+    )
     return {"experiment_id": experiment_id, "processing_time": elapsed, "download_url": f"/api/download/{experiment_id}"}
 
 
@@ -374,18 +645,15 @@ async def degrade(
     started = time.perf_counter()
     experiment_id, path = save_image(output, "degraded")
     elapsed = time.perf_counter() - started
-    with Session() as db:
-        db.add(Experiment(
-            experiment_id=experiment_id,
-            operation="degradation",
-            algorithm=kind,
-            parameters=json.dumps({"strength": float(strength)}),
-            processing_time=elapsed,
-            source_path=filename,
-            output_path=str(path),
-            created_at=time.time(),
-        ))
-        db.commit()
+    record_experiment(
+        experiment_id=experiment_id,
+        operation="degradation",
+        algorithm=kind,
+        parameters={"strength": float(strength)},
+        processing_time=elapsed,
+        source_path=filename,
+        output_path=path,
+    )
     return {
         "experiment_id": experiment_id,
         "processing_time": elapsed,
@@ -407,7 +675,7 @@ async def autopsy(
     residual = np.clip(np.abs(processed.astype(np.float32) - reference_image.astype(np.float32)).mean(axis=2) * 3, 0, 255)
     heatmap = cv2.applyColorMap(residual.astype(np.uint8), cv2.COLORMAP_JET)
     _, path = save_image(heatmap, "autopsy")
-    report["heatmap_url"] = f"/api/file/{path.name}"
+    report["heatmap_url"] = f"/api/file/{Path(path).name}"
     return report
 
 
@@ -430,62 +698,105 @@ async def frontier(
 async def svd(file: UploadFile = File(...), k: int = Form(20), mode: str = Form("grayscale")):
     image, filename = read_upload(file)
     height, width = image.shape[:2]
+    max_rank = min(height, width)
+    if mode not in {"grayscale", "rgb"}:
+        raise HTTPException(422, "Mode must be grayscale or rgb")
     if k < 1:
         raise HTTPException(422, "K must be at least 1")
-    if k > min(height, width):
-        raise HTTPException(422, f"K cannot exceed {min(height, width)}")
-    start = time.perf_counter()
-    if mode == "rgb":
-        reconstructed = np.empty_like(image)
-        singular_values = []
-        energy = []
-        for channel in range(3):
-            matrix = image[:, :, channel].astype(np.float32)
-            u, s, vt = np.linalg.svd(matrix, full_matrices=False)
-            singular_values.append(s.tolist())
-            rank = min(k, len(s))
-            reconstructed[:, :, channel] = np.clip(u[:, :rank] @ np.diag(s[:rank]) @ vt[:rank, :], 0, 255)
-            energy.append(float(np.sum(s[:rank] ** 2) / np.sum(s ** 2)))
-        frobenius_error = float(np.linalg.norm(image.astype(np.float32) - reconstructed.astype(np.float32)))
-    else:
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        u, s, vt = np.linalg.svd(gray, full_matrices=False)
-        rank = min(k, len(s))
-        approximation = u[:, :rank] @ np.diag(s[:rank]) @ vt[:rank, :]
-        reconstructed = cv2.cvtColor(np.clip(approximation, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
-        singular_values = [s.tolist()]
-        energy = [float(np.sum(s[:rank] ** 2) / np.sum(s ** 2))]
-        frobenius_error = float(np.linalg.norm(gray - approximation))
+    if k > max_rank:
+        raise HTTPException(422, f"K cannot exceed {max_rank}")
 
-    experiment_id, path = save_image(reconstructed, "svd")
+    start = time.perf_counter()
+    result = reconstruct_svd(image, k, mode)
+    experiment_id, path = save_image(result["reconstructed"], "svd")
     elapsed = time.perf_counter() - start
-    psnr_value = peak_signal_noise_ratio(image, reconstructed, data_range=255)
-    ssim_value = structural_similarity(image, reconstructed, channel_axis=2, data_range=255)
-    with Session() as db:
-        db.add(Experiment(
-            experiment_id=experiment_id,
-            operation="svd",
-            algorithm=f"SVD {mode}",
-            parameters=json.dumps({"k": k, "mode": mode}),
-            processing_time=elapsed,
-            psnr=float(psnr_value),
-            ssim=float(ssim_value),
-            source_path=filename,
-            output_path=str(path),
-            created_at=time.time(),
-        ))
-        db.commit()
+    record_experiment(
+        experiment_id=experiment_id,
+        operation="svd",
+        algorithm=f"SVD {mode}",
+        parameters={"k": result["k"], "mode": mode},
+        processing_time=elapsed,
+        source_path=filename,
+        output_path=path,
+        psnr=result["psnr"],
+        ssim=result["ssim"],
+    )
     return {
         "experiment_id": experiment_id,
-        "k": k,
+        "k": result["k"],
+        "max_rank": max_rank,
         "mode": mode,
-        "energy_retention": energy,
-        "frobenius_error": frobenius_error,
-        "psnr": float(psnr_value),
-        "ssim": float(ssim_value),
-        "singular_values_preview": singular_values[0][:50],
+        "energy_retention": result["energy_retention"],
+        "frobenius_error": result["frobenius_error"],
+        "mse": result["mse"],
+        "psnr": result["psnr"],
+        "ssim": result["ssim"],
+        "storage": result["storage"],
+        "singular_values_preview": result["singular_values_preview"][0],
         "download_url": f"/api/download/{experiment_id}",
     }
+
+
+@app.post("/api/svd/compare")
+async def svd_compare(
+    file: UploadFile = File(...),
+    ranks: str = Form("5,20,50"),
+    mode: str = Form("grayscale"),
+):
+    image, filename = read_upload(file)
+    height, width = image.shape[:2]
+    max_rank = min(height, width)
+    if mode not in {"grayscale", "rgb"}:
+        raise HTTPException(422, "Mode must be grayscale or rgb")
+
+    parsed_ranks: list[int] = []
+    for token in ranks.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        try:
+            value = int(token)
+        except ValueError as exc:
+            raise HTTPException(422, "Ranks must be comma-separated integers") from exc
+        if value < 1 or value > max_rank:
+            raise HTTPException(422, f"Each rank must be between 1 and {max_rank}")
+        if value not in parsed_ranks:
+            parsed_ranks.append(value)
+    if not parsed_ranks:
+        raise HTTPException(422, "Provide at least one rank")
+    if len(parsed_ranks) > 8:
+        raise HTTPException(422, "Compare at most 8 ranks at a time")
+
+    decomposition = decompose_svd(image, mode)
+    results = []
+    for rank in sorted(parsed_ranks):
+        started = time.perf_counter()
+        result = reconstruct_svd(image, rank, mode, decomposition)
+        experiment_id, path = save_image(result["reconstructed"], "svd-compare")
+        elapsed = time.perf_counter() - started
+        record_experiment(
+            experiment_id=experiment_id,
+            operation="svd-compare",
+            algorithm=f"SVD {mode}",
+            parameters={"k": result["k"], "mode": mode},
+            processing_time=elapsed,
+            source_path=filename,
+            output_path=path,
+            psnr=result["psnr"],
+            ssim=result["ssim"],
+        )
+        results.append({
+            "experiment_id": experiment_id,
+            "k": result["k"],
+            "energy_retention": result["energy_retention"],
+            "frobenius_error": result["frobenius_error"],
+            "mse": result["mse"],
+            "psnr": result["psnr"],
+            "ssim": result["ssim"],
+            "storage": result["storage"],
+            "download_url": f"/api/download/{experiment_id}",
+        })
+    return {"mode": mode, "max_rank": max_rank, "results": results}
 
 
 @app.get("/api/download/{experiment_id}")
@@ -494,18 +805,19 @@ def download(experiment_id: str):
         record = db.query(Experiment).filter(Experiment.experiment_id == experiment_id).first()
     if not record:
         raise HTTPException(404, "Experiment not found")
-    path = Path(record.output_path)
-    if not path.is_file():
+    data = read_output(record.output_path)
+    if data is None:
         raise HTTPException(404, "Output file missing")
-    return FileResponse(path, media_type="image/png", filename=f"{experiment_id}.png")
+    return png_response(data, experiment_id)
 
 
 @app.get("/api/file/{filename}")
 def download_file(filename: str):
-    path = OUTPUTS / Path(filename).name
-    if not path.is_file():
+    safe_name = Path(filename).name
+    data = read_output(f"outputs/{safe_name}")
+    if data is None:
         raise HTTPException(404, "File not found")
-    return FileResponse(path, media_type="image/png", filename=path.name)
+    return Response(content=data, media_type="image/png")
 
 
 @app.get("/api/experiments")
@@ -517,7 +829,7 @@ def experiments():
             "experiment_id": row.experiment_id,
             "operation": row.operation,
             "algorithm": row.algorithm,
-            "parameters": json.loads(row.parameters),
+            "parameters": json.loads(row.parameters) if row.parameters else {},
             "processing_time": row.processing_time,
             "psnr": row.psnr,
             "ssim": row.ssim,
@@ -534,9 +846,7 @@ def delete_experiment(experiment_id: str):
         record = db.query(Experiment).filter(Experiment.experiment_id == experiment_id).first()
         if not record:
             raise HTTPException(404, "Experiment not found")
-        path = Path(record.output_path)
-        if path.is_file():
-            path.unlink()
+        delete_output(record.output_path)
         db.delete(record)
         db.commit()
     return {"deleted": experiment_id}
@@ -547,7 +857,7 @@ def dashboard():
     with Session() as db:
         records = db.query(Experiment).order_by(Experiment.created_at.desc()).all()
     restoration_count = sum(row.operation == "restoration" for row in records)
-    svd_count = sum(row.operation == "svd" for row in records)
+    svd_count = sum(row.operation in {"svd", "svd-compare"} for row in records)
     processing_times = [row.processing_time for row in records if row.processing_time is not None]
     return {
         "total_images_processed": len(records),

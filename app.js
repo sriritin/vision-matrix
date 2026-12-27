@@ -77,13 +77,13 @@ async function dashboardPage() {
         <div class="section-card-body"><table class="table"><thead><tr><th>ID</th><th>Operation</th><th>Algorithm</th><th>PSNR</th><th>Created</th></tr></thead><tbody>${rows}</tbody></table></div>
       </section>
       <section class="section-card"><div class="section-card-header"><h2>Processing overview</h2></div>
-        <div class="section-card-body"><div class="empty"><strong>Activity chart ready</strong>${data.total_images_processed ? "Results are loaded from SQLite." : "Process an image to generate activity."}</div></div>
+        <div class="section-card-body"><div class="empty"><strong>Activity chart ready</strong>${data.total_images_processed ? "Results are loaded from the database." : "Process an image to generate activity."}</div></div>
       </section>
     </div>`;
 }
 
 function metric(label, value) {
-  return `<article class="card metric-card"><span>${label}</span><strong>${value}</strong><small>LIVE / LOCAL DATABASE</small></article>`;
+  return `<article class="card metric-card"><span>${label}</span><strong>${value}</strong><small>LIVE / DATABASE</small></article>`;
 }
 
 function studioTemplate(options = {}) {
@@ -100,6 +100,7 @@ function studioTemplate(options = {}) {
       </section>
       ${options.presets ? `<section><h3>03 / Presets</h3><div class="preset-grid">${options.presets}</div></section>` : ""}
       <section><button class="primary-button" id="runButton" disabled>${options.runLabel ?? "Run processing"} →</button></section>
+      ${options.extra ? `<section>${options.extra}</section>` : ""}
     </aside>
     <section class="card preview-card">
       <div class="preview-toolbar"><strong id="imageName">NO IMAGE LOADED</strong><div><label class="reveal-control" for="revealRange">BEFORE / AFTER <input id="revealRange" type="range" min="0" max="100" value="50" disabled></label><button id="compareButton" disabled>ORIGINAL</button><button id="downloadButton" disabled>DOWNLOAD PNG</button></div></div>
@@ -139,6 +140,8 @@ function bindStudio({ algorithmControl = "algorithm", runServer = null, analyze 
       if (output) output.textContent = rank.value;
     });
   }
+  const compareRanksButton = document.querySelector("#compareRanksButton");
+  if (compareRanksButton) compareRanksButton.addEventListener("click", compareSvdRanks);
 
   function loadFile(file) {
     if (!file || !["image/jpeg","image/png","image/webp"].includes(file.type)) {
@@ -165,6 +168,8 @@ function bindStudio({ algorithmControl = "algorithm", runServer = null, analyze 
         document.querySelector("#originalSize").textContent = `${image.naturalWidth} × ${image.naturalHeight} PX`;
         document.querySelector("#runButton").disabled = false;
         document.querySelector("#clearButton").disabled = false;
+        const compareRanksButton = document.querySelector("#compareRanksButton");
+        if (compareRanksButton) compareRanksButton.disabled = false;
         sourceCanvas.width = image.naturalWidth;
         sourceCanvas.height = image.naturalHeight;
         sourceCtx.drawImage(image, 0, 0);
@@ -230,6 +235,8 @@ function bindStudio({ algorithmControl = "algorithm", runServer = null, analyze 
     document.querySelector("#clearButton").disabled = true;
     document.querySelector("#downloadButton").disabled = true;
     document.querySelector("#compareButton").disabled = true;
+    const compareRanksButton = document.querySelector("#compareRanksButton");
+    if (compareRanksButton) compareRanksButton.disabled = true;
     revealRange.disabled = true;
     revealRange.value = 50;
   });
@@ -338,13 +345,95 @@ async function serverSvdRun() {
   form.append("k", document.querySelector("#rank").value);
   form.append("mode", document.querySelector("#svdMode").value);
   const response = await fetch(`${API}/api/svd`, { method: "POST", body: form });
-  if (!response.ok) throw new Error(await response.text());
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    throw new Error(detail.detail || "SVD failed");
+  }
   const data = await response.json();
   const download = await fetch(`${API}${data.download_url}`);
+  if (!download.ok) throw new Error("Could not load the reconstructed image");
   setCanvasOutput(await download.blob());
   const engine = document.querySelector("#engineInfo");
-  engine.textContent = `K ${data.k} · PSNR ${data.psnr.toFixed(2)}`;
-  toast(`SVD complete · PSNR ${data.psnr.toFixed(2)} dB`);
+  engine.textContent = `K ${data.k} · PSNR ${formatQuality(data.psnr)}`;
+  const energy = document.querySelector("#svdEnergy");
+  if (energy) energy.textContent = `${(data.energy_retention[0] * 100).toFixed(2)}%`;
+  const compression = document.querySelector("#svdCompression");
+  if (compression) compression.textContent = `${data.storage.compression_ratio.toFixed(2)}×`;
+  const quality = document.querySelector("#svdQuality");
+  if (quality) quality.textContent = `${formatQuality(data.psnr)} dB / ${data.ssim.toFixed(4)}`;
+  drawSpectrum(data.singular_values_preview, data.k);
+  toast(`SVD complete · PSNR ${formatQuality(data.psnr)} dB`);
+}
+
+function formatQuality(value) {
+  return value === null || value === undefined || !Number.isFinite(Number(value)) ? "∞" : Number(value).toFixed(2);
+}
+
+function drawSpectrum(values, rankK) {
+  const canvas = document.querySelector("#svdSpectrum");
+  if (!canvas || !Array.isArray(values) || !values.length) return;
+  const ctx = canvas.getContext("2d");
+  const width = canvas.width, height = canvas.height;
+  ctx.clearRect(0, 0, width, height);
+  const pad = { left: 34, right: 12, top: 14, bottom: 20 };
+  const max = Math.max(...values, 1e-9);
+  const plotW = width - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+  ctx.strokeStyle = "#dde2ec";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(pad.left, pad.top, plotW, plotH);
+  ctx.fillStyle = "#738095";
+  ctx.font = "9px 'IBM Plex Mono', monospace";
+  ctx.fillText("σᵢ (log)", 4, pad.top + 8);
+  ctx.fillText("singular value index", width - 118, height - 5);
+  ctx.beginPath();
+  values.forEach((value, index) => {
+    const x = pad.left + (index / Math.max(1, values.length - 1)) * plotW;
+    const y = pad.top + plotH - (Math.log10(1 + value) / Math.log10(1 + max)) * plotH;
+    if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = "#6d5dfc";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  if (rankK >= 1) {
+    const clamped = Math.min(rankK, values.length);
+    const x = pad.left + ((clamped - 1) / Math.max(1, values.length - 1)) * plotW;
+    ctx.beginPath();
+    ctx.moveTo(x, pad.top);
+    ctx.lineTo(x, pad.top + plotH);
+    ctx.strokeStyle = "#35b8cf";
+    ctx.setLineDash([4, 3]);
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#35b8cf";
+    ctx.fillText(`k=${rankK}`, Math.min(x + 4, width - 42), pad.top + 10);
+  }
+}
+
+async function compareSvdRanks() {
+  if (!sourceFile) return toast("Load an image first");
+  const container = document.querySelector("#compareResults");
+  const button = document.querySelector("#compareRanksButton");
+  const form = new FormData();
+  form.append("file", sourceFile);
+  form.append("ranks", document.querySelector("#compareRanks").value);
+  form.append("mode", document.querySelector("#svdMode").value);
+  button.disabled = true;
+  button.textContent = "Comparing…";
+  try {
+    const response = await fetch(`${API}/api/svd/compare`, { method: "POST", body: form });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || "Rank comparison failed");
+    const rows = data.results.map(row => `<tr><td>${row.k}</td><td>${(row.energy_retention[0] * 100).toFixed(2)}%</td><td>${row.storage.compression_ratio.toFixed(2)}×</td><td>${row.mse.toFixed(4)}</td><td>${formatQuality(row.psnr)}</td><td>${row.ssim.toFixed(4)}</td><td><a class="chip" href="${API}${row.download_url}" target="_blank" rel="noopener">PNG</a></td></tr>`).join("");
+    container.innerHTML = `<div class="compare-table-wrap"><table class="table"><thead><tr><th>K</th><th>Energy</th><th>Ratio</th><th>MSE</th><th>PSNR</th><th>SSIM</th><th>Image</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+    toast(`Compared ${data.results.length} ranks`);
+  } catch (error) {
+    toast(error.message || "Rank comparison failed");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Compare ranks";
+  }
 }
 
 async function serverDepixelizeRun() {
@@ -368,7 +457,7 @@ async function serverDepixelizeRun() {
 async function renderPage(name) {
   activePage = name;
   document.querySelectorAll(".nav-item").forEach(item => item.classList.toggle("active", item.dataset.page === name));
-  breadcrumb.textContent = `WORKSPACE / ${pageNames[name].toUpperCASE?.() ?? pageNames[name].toUpperCase()}`;
+  breadcrumb.textContent = `WORKSPACE / ${pageNames[name].toUpperCase()}`;
   if (name === "dashboard") {
     page.innerHTML = await dashboardPage();
   } else if (name === "restoration" || name === "intelligence") {
@@ -399,7 +488,8 @@ async function renderPage(name) {
       svd: true,
       title: name === "reconstruction" ? "SVD Reconstruction" : name === "compression" ? "SVD Compression Studio" : "Advanced SVD Laboratory",
       subtitle: "Rank-K approximation using real singular value decomposition",
-      controls: `<div class="field"><label for="rank">Rank K <span id="rankValue">20</span></label><input id="rank" type="range" min="1" max="100" value="20"></div><div class="field"><label for="svdMode">Decomposition mode</label><select id="svdMode"><option value="${mode}">${mode === "rgb" ? "RGB channel-wise" : "Grayscale"}</select></div><div class="analysis-grid" id="svdInfo"><div><span>Formula</span><strong>Aₖ=UₖΣₖVᵀₖ</strong></div><div><span>Storage</span><strong>U + Σ + Vᵀ</strong></div></div>`
+      controls: `<div class="field"><label for="rank">Rank K <span id="rankValue">20</span></label><input id="rank" type="range" min="1" max="100" value="20"></div><div class="field"><label for="svdMode">Decomposition mode</label><select id="svdMode"><option value="${mode}">${mode === "rgb" ? "RGB channel-wise" : "Grayscale"}</select></div><div class="analysis-grid" id="svdInfo"><div><span>Formula</span><strong>Aₖ=UₖΣₖVᵀₖ</strong></div><div><span>Energy kept</span><strong id="svdEnergy">—</strong></div><div><span>Compression ratio</span><strong id="svdCompression">—</strong></div><div><span>PSNR / SSIM</span><strong id="svdQuality">—</strong></div></div>`,
+      extra: `<h3>04 / Rank comparison & spectrum</h3><div class="field"><label for="compareRanks">Ranks <span>comma separated, max 8</span></label><input id="compareRanks" value="5,10,20,50,100"></div><button class="secondary-button" id="compareRanksButton" disabled>Compare ranks</button><canvas id="svdSpectrum" class="spectrum-canvas" width="460" height="150"></canvas><div id="compareResults"></div>`
     });
     bindStudio({ runServer: serverSvdRun });
   } else if (name === "history") {
@@ -421,20 +511,38 @@ async function renderPage(name) {
       link.click();
     });
   } else if (name === "math") {
-    page.innerHTML = `${header("Mathematical Lab","Interactive image and linear algebra tools")}
-      <div class="grid-2"><section class="section-card"><div class="section-card-header"><h2>10-module curriculum</h2></div><div class="section-card-body"><table class="table"><tbody>${[
-        "Foundations","Vector Spaces","Matrices","Linear Transformations","Linear Systems","Eigenvalues and Eigenvectors","Theory of Equations I","Theory of Equations II","Reciprocal Equations","Singular Value Decomposition"
-      ].map((item,i)=>`<tr><td>${i+1}</td><td>${item}</td></tr>`).join("")}</tbody></table></div></section>
-      <section class="section-card"><div class="section-card-header"><h2>Matrix calculator</h2></div><div class="section-card-body"><div class="field"><label>Comma-separated matrix</label><input id="matrixInput" value="1,2,3;4,5,6;7,8,10"></div><button class="primary-button" id="matrixButton" style="margin-top:10px">Calculate determinant</button><div id="matrixResult" style="margin-top:12px;font-family:'IBM Plex Mono';font-size:11px"></div></div></section></div>`;
-    document.querySelector("#matrixButton").addEventListener("click", () => {
-      try {
-        const rows = document.querySelector("#matrixInput").value.split(";").map(row => row.split(",").map(Number));
-        if (rows.length !== 3 || rows.some(row => row.length !== 3)) throw new Error();
-        const a=rows[0][0],b=rows[0][1],c=rows[0][2],d=rows[1][0],e=rows[1][1],f=rows[1][2],g=rows[2][0],h=rows[2][1],i=rows[2][2];
-        const det=a*(e*i-f*h)-b*(d*i-f*g)+c*(d*h-e*g);
-        document.querySelector("#matrixResult").textContent=`det(A) = ${det}`;
-      } catch { document.querySelector("#matrixResult").textContent="Enter a valid 3×3 matrix."; }
-    });
+    const curriculum = ["Foundations", "Vector Spaces", "Matrices", "Linear Transformations", "Linear Systems", "Eigenvalues and Eigenvectors", "Theory of Equations I", "Theory of Equations II", "Reciprocal Equations", "Singular Value Decomposition"];
+    page.innerHTML = `${header("Mathematical Lab", "Interactive linear algebra and theory of equations tools")}
+      <div class="grid-2">
+        <section class="section-card"><div class="section-card-header"><h2>Matrix operations & Gaussian elimination</h2></div><div class="section-card-body">
+          <div class="field"><label for="matrixA">Matrix A <span>rows separated by ;</span></label><input id="matrixA" value="1,2,3;4,5,6;7,8,10"></div>
+          <div class="field"><label for="matrixB">Matrix B <span>for A+B and A×B</span></label><input id="matrixB" value="2,0,1;1,3,2;0,1,4"></div>
+          <div class="math-actions">
+            <button class="chip" data-matrix-op="transpose">Aᵀ</button>
+            <button class="chip" data-matrix-op="add">A + B</button>
+            <button class="chip" data-matrix-op="multiply">A × B</button>
+            <button class="chip" data-matrix-op="determinant">det(A)</button>
+            <button class="chip" data-matrix-op="rank">rank(A)</button>
+            <button class="chip" data-matrix-op="rref">Gaussian elimination</button>
+            <button class="chip" data-matrix-op="eigen">Eigenvalues & eigenvectors</button>
+          </div>
+          <div class="math-output" id="matrixResult"><div class="empty"><strong>Ready</strong>Choose an operation to calculate with real numbers.</div></div>
+        </div></section>
+        <section class="section-card"><div class="section-card-header"><h2>Theory of equations</h2></div><div class="section-card-body">
+          <div class="field"><label for="polyInput">Polynomial coefficients <span>highest degree first</span></label><input id="polyInput" value="1,-6,11,-6"></div>
+          <div class="field"><label for="polyPoint">Evaluate / divide at x or root r</label><input id="polyPoint" type="number" step="any" value="1"></div>
+          <div class="math-actions">
+            <button class="chip" data-poly-op="roots">Find all roots</button>
+            <button class="chip" data-poly-op="evaluate">Evaluate p(r)</button>
+            <button class="chip" data-poly-op="divide">Divide by (x − r)</button>
+            <button class="chip" data-poly-op="relations">Root relations</button>
+          </div>
+          <div class="math-output" id="polyResult"><div class="empty"><strong>Ready</strong>Enter coefficients such as 1,-6,11,-6.</div></div>
+        </div></section>
+      </div>
+      <section class="section-card" style="margin-top:14px"><div class="section-card-header"><h2>10-module curriculum</h2></div><div class="section-card-body"><table class="table"><tbody>${curriculum.map((item, index) => `<tr><td>${index + 1}</td><td>${item}</td></tr>`).join("")}</tbody></table></div></section>`;
+    document.querySelectorAll("[data-matrix-op]").forEach(button => button.addEventListener("click", () => runMatrixOperation(button.dataset.matrixOp)));
+    document.querySelectorAll("[data-poly-op]").forEach(button => button.addEventListener("click", () => runPolynomialOperation(button.dataset.polyOp)));
   } else if (name === "datasets") {
     page.innerHTML = `${header("Dataset Manager","Organize local research datasets without automatic downloads")}
       <div class="grid-3"><section class="section-card"><div class="section-card-header"><h2>Compression</h2></div><div class="section-card-body"><div class="empty"><strong>Kodak</strong>Import a licensed local dataset.</div></div></section><section class="section-card"><div class="section-card-header"><h2>Deblurring</h2></div><div class="section-card-body"><div class="empty"><strong>GoPro / RealBlur</strong>Import only with source approval.</div></div></section><section class="section-card"><div class="section-card-header"><h2>Super-resolution</h2></div><div class="section-card-body"><div class="empty"><strong>DIV2K / REDS</strong>No datasets downloaded automatically.</div></div></section></div>`;
@@ -538,13 +646,281 @@ async function historyPage() {
     if (response.ok) records = await response.json();
   } catch {}
   const rows = records.length ? records.map(row => `<tr><td>${row.experiment_id.slice(0,12)}</td><td>${row.operation}</td><td>${row.algorithm}</td><td>${row.processing_time.toFixed(3)} s</td><td>${row.psnr?.toFixed(2) ?? "—"}</td><td><button class="chip" data-delete="${row.experiment_id}">Delete</button></td></tr>`).join("") : `<tr><td colspan="6"><div class="empty"><strong>No stored experiments</strong>Processed outputs appear here automatically.</div></td></tr>`;
-  page.innerHTML = `${header("Experiment History","Persistent SQLite experiment records")}
+  page.innerHTML = `${header("Experiment History","Persistent experiment records")}
     <section class="section-card"><div class="section-card-header"><h2>Stored records</h2></div><div class="section-card-body"><table class="table"><thead><tr><th>ID</th><th>Operation</th><th>Algorithm</th><th>Time</th><th>PSNR</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
   document.querySelectorAll("[data-delete]").forEach(button => button.addEventListener("click", async () => {
     await fetch(`${API}/api/experiments/${button.dataset.delete}`, { method:"DELETE" });
     toast("Experiment deleted");
     await historyPage();
   }));
+}
+
+function formatNumber(value, digits = 4) {
+  if (!Number.isFinite(value)) return String(value);
+  if (Math.abs(value) < 1e-10) return "0";
+  return String(Number(value.toFixed(digits)));
+}
+
+function matrixToText(matrix) {
+  return matrix.map(row => row.map(value => formatNumber(value).padStart(8)).join(" ")).join("\n");
+}
+
+function parseMatrixInput(text) {
+  const rows = String(text).trim().split(/[;\n]+/).map(row => row.trim()).filter(Boolean)
+    .map(row => row.split(/[,\s]+/).filter(Boolean).map(Number));
+  if (!rows.length || rows.some(row => !row.length || row.some(value => !Number.isFinite(value)))) {
+    throw new Error("Enter a matrix of real numbers");
+  }
+  const columns = rows[0].length;
+  if (rows.some(row => row.length !== columns)) throw new Error("Every row must have the same number of entries");
+  return rows;
+}
+
+function matrixTranspose(matrix) {
+  return matrix[0].map((_, col) => matrix.map(row => row[col]));
+}
+
+function matrixAdd(a, b) {
+  if (a.length !== b.length || a[0].length !== b[0].length) throw new Error("A and B must have the same dimensions");
+  return a.map((row, r) => row.map((value, c) => value + b[r][c]));
+}
+
+function matrixMultiply(a, b) {
+  if (a[0].length !== b.length) throw new Error("Columns of A must equal rows of B");
+  return a.map(row => b[0].map((_, col) => row.reduce((sum, value, index) => sum + value * b[index][col], 0)));
+}
+
+function matrixRref(input, tolerance = 1e-9) {
+  const matrix = input.map(row => row.slice());
+  const rows = matrix.length, cols = matrix[0].length;
+  const steps = [];
+  const pivots = [];
+  let determinant = rows === cols ? 1 : null;
+  let sign = 1;
+  let pivotRow = 0;
+  for (let col = 0; col < cols && pivotRow < rows; col++) {
+    let best = pivotRow;
+    for (let r = pivotRow + 1; r < rows; r++) {
+      if (Math.abs(matrix[r][col]) > Math.abs(matrix[best][col])) best = r;
+    }
+    if (Math.abs(matrix[best][col]) < tolerance) continue;
+    if (best !== pivotRow) {
+      [matrix[best], matrix[pivotRow]] = [matrix[pivotRow], matrix[best]];
+      sign *= -1;
+    }
+    const pivotValue = matrix[pivotRow][col];
+    if (rows === cols) determinant *= pivotValue;
+    matrix[pivotRow] = matrix[pivotRow].map(value => value / pivotValue);
+    for (let r = 0; r < rows; r++) {
+      if (r === pivotRow) continue;
+      const factor = matrix[r][col];
+      if (Math.abs(factor) < tolerance) continue;
+      matrix[r] = matrix[r].map((value, c) => value - factor * matrix[pivotRow][c]);
+    }
+    pivots.push(col);
+    if (steps.length < 12) steps.push({ column: col, matrix: matrix.map(row => row.slice()) });
+    pivotRow += 1;
+  }
+  if (rows === cols) determinant = pivots.length === rows ? sign * determinant : 0;
+  return { matrix, steps, pivots, rank: pivotRow, determinant };
+}
+
+const complexAdd = (a, b) => ({ re: a.re + b.re, im: a.im + b.im });
+const complexSub = (a, b) => ({ re: a.re - b.re, im: a.im - b.im });
+const complexMul = (a, b) => ({ re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re });
+const complexDiv = (a, b) => {
+  const denominator = b.re * b.re + b.im * b.im || 1e-18;
+  return { re: (a.re * b.re + a.im * b.im) / denominator, im: (a.im * b.re - a.re * b.im) / denominator };
+};
+const complexAbs = a => Math.hypot(a.re, a.im);
+
+function formatComplex(value, digits = 4) {
+  const re = Math.abs(value.re) < 1e-9 ? 0 : value.re;
+  const im = Math.abs(value.im) < 1e-9 ? 0 : value.im;
+  if (!im) return formatNumber(re, digits);
+  if (!re) return `${formatNumber(im, digits)}i`;
+  return `${formatNumber(re, digits)} ${im >= 0 ? "+" : "−"} ${formatNumber(Math.abs(im), digits)}i`;
+}
+
+function complexPolyEval(coefficients, z) {
+  let value = { re: 0, im: 0 };
+  for (const coefficient of coefficients) {
+    value = complexAdd(complexMul(value, z), { re: coefficient, im: 0 });
+  }
+  return value;
+}
+
+function polynomialRoots(input) {
+  let coefficients = input.slice();
+  while (coefficients.length > 1 && Math.abs(coefficients[0]) < 1e-14) coefficients.shift();
+  const degree = coefficients.length - 1;
+  if (degree < 1) return [];
+  const lead = coefficients[0];
+  coefficients = coefficients.map(value => value / lead);
+  if (degree === 1) return [{ re: -coefficients[1], im: 0 }];
+  const radius = 1 + Math.max(...coefficients.slice(1).map(Math.abs));
+  let roots = Array.from({ length: degree }, (_, index) => {
+    const angle = (2 * Math.PI * index) / degree + 0.4;
+    return { re: radius * Math.cos(angle), im: radius * Math.sin(angle) };
+  });
+  for (let iteration = 0; iteration < 500; iteration++) {
+    let maxDelta = 0;
+    for (let i = 0; i < degree; i++) {
+      const numerator = complexPolyEval(coefficients, roots[i]);
+      let denominator = { re: 1, im: 0 };
+      for (let j = 0; j < degree; j++) {
+        if (j !== i) denominator = complexMul(denominator, complexSub(roots[i], roots[j]));
+      }
+      if (complexAbs(denominator) < 1e-18) denominator = { re: 1e-18, im: 0 };
+      const delta = complexDiv(numerator, denominator);
+      roots[i] = complexSub(roots[i], delta);
+      maxDelta = Math.max(maxDelta, complexAbs(delta));
+    }
+    if (maxDelta < 1e-13) break;
+  }
+  return roots;
+}
+
+function polynomialText(coefficients) {
+  const degree = coefficients.length - 1;
+  const text = coefficients.map((value, index) => {
+    const power = degree - index;
+    const absValue = formatNumber(Math.abs(value));
+    const lead = index === 0 ? (value < 0 ? "−" : "") : (value < 0 ? " − " : " + ");
+    if (power === 0) return `${lead}${absValue}`;
+    const term = Math.abs(value) === 1 ? "" : `${absValue}·`;
+    return `${lead}${term}x${power > 1 ? `^${power}` : ""}`;
+  }).join("");
+  return text || "0";
+}
+
+function syntheticDivision(coefficients, point) {
+  const quotient = [];
+  let remainder = 0;
+  for (const coefficient of coefficients) {
+    remainder = remainder * point + coefficient;
+    quotient.push(remainder);
+  }
+  remainder = quotient.pop();
+  return { quotient, remainder };
+}
+
+function eigenDecomposition(matrix) {
+  const n = matrix.length;
+  if (matrix.some(row => row.length !== n)) throw new Error("Eigenvalues need a square matrix");
+  let b = matrix.map((row, r) => row.map((_, c) => (r === c ? 1 : 0)));
+  const coefficients = [1];
+  for (let k = 1; k <= n; k++) {
+    b = matrixMultiply(matrix, b);
+    let trace = 0;
+    for (let i = 0; i < n; i++) trace += b[i][i];
+    const coefficient = -trace / k;
+    coefficients.push(coefficient);
+    for (let i = 0; i < n; i++) b[i][i] += coefficient;
+  }
+  const roots = polynomialRoots(coefficients).sort((a, b) => (Math.abs(a.im) < 1e-6 ? 0 : 1) - (Math.abs(b.im) < 1e-6 ? 0 : 1) || a.re - b.re);
+  const eigenvalues = roots.map(root => Math.abs(root.im) < 1e-6 ? { re: root.re, im: 0 } : root);
+  const allReal = eigenvalues.every(value => !value.im);
+  const eigenvectors = [];
+  if (allReal) {
+    for (const eigenvalue of eigenvalues) {
+      const lambda = eigenvalue.re;
+      const shifted = matrix.map((row, r) => row.map((value, c) => value - (r === c ? lambda : 0)));
+      const reduced = matrixRref(shifted, 1e-7);
+      const freeColumn = Array.from({ length: n }, (_, index) => index).find(index => !reduced.pivots.includes(index));
+      if (freeColumn === undefined) continue;
+      const vector = Array(n).fill(0);
+      vector[freeColumn] = 1;
+      reduced.pivots.forEach((pivotColumn, rowIndex) => {
+        vector[pivotColumn] = -reduced.matrix[rowIndex][freeColumn];
+      });
+      const scale = Math.max(...vector.map(Math.abs)) || 1;
+      eigenvectors.push({ value: lambda, vector: vector.map(value => value / scale) });
+    }
+  }
+  return { characteristicPolynomial: coefficients, eigenvalues, eigenvectors, allReal };
+}
+
+function runMatrixOperation(operation) {
+  const output = document.querySelector("#matrixResult");
+  try {
+    const a = parseMatrixInput(document.querySelector("#matrixA").value);
+    const b = () => parseMatrixInput(document.querySelector("#matrixB").value);
+    let html = "";
+    if (operation === "transpose") {
+      html = `<div><span>Transpose Aᵀ</span><pre>${matrixToText(matrixTranspose(a))}</pre></div>`;
+    } else if (operation === "add") {
+      html = `<div><span>A + B</span><pre>${matrixToText(matrixAdd(a, b()))}</pre></div>`;
+    } else if (operation === "multiply") {
+      html = `<div><span>A × B</span><pre>${matrixToText(matrixMultiply(a, b()))}</pre></div>`;
+    } else if (operation === "determinant") {
+      if (a.length !== a[0].length) throw new Error("Determinant needs a square matrix");
+      const reduced = matrixRref(a);
+      html = `<div><span>det(A)</span><pre>${formatNumber(reduced.determinant)}</pre></div>`;
+    } else if (operation === "rank") {
+      const reduced = matrixRref(a);
+      html = `<div><span>rank(A)</span><pre>${reduced.rank}</pre></div>`;
+    } else if (operation === "rref") {
+      const reduced = matrixRref(a);
+      const steps = reduced.steps.map(step => `<div class="math-step"><span>after pivot column ${step.column + 1}</span><pre>${matrixToText(step.matrix)}</pre></div>`).join("");
+      html = `<div><span>Gaussian elimination (RREF) · rank ${reduced.rank}${reduced.determinant !== null ? ` · det ${formatNumber(reduced.determinant)}` : ""}</span><pre>${matrixToText(reduced.matrix)}</pre>${steps}</div>`;
+    } else if (operation === "eigen") {
+      const eigen = eigenDecomposition(a);
+      const degree = eigen.characteristicPolynomial.length - 1;
+      const polynomial = eigen.characteristicPolynomial.map((value, index) => {
+        const power = degree - index;
+        const absValue = formatNumber(Math.abs(value));
+        const lead = index === 0 ? (value < 0 ? "−" : "") : (value < 0 ? " − " : " + ");
+        if (power === 0) return `${lead}${absValue}`;
+        const term = Math.abs(value) === 1 ? "" : `${absValue}·`;
+        return `${lead}${term}λ${power > 1 ? `^${power}` : ""}`;
+      }).join("");
+      const eigenvalues = eigen.eigenvalues.map(value => formatComplex(value)).join(", ");
+      const vectors = eigen.allReal ? eigen.eigenvectors.map(item => `<div class="math-step"><span>λ = ${formatComplex({ re: item.value, im: 0 })} · eigenvector</span><pre>${matrixToText([item.vector])}</pre></div>`).join("") : `<div class="math-step"><span>Eigenvectors</span><pre>Complex eigenvalues: eigenvectors are not shown.</pre></div>`;
+      html = `<div><span>Characteristic polynomial</span><pre>${polynomial}</pre></div><div><span>Eigenvalues</span><pre>${eigenvalues}</pre></div>${vectors}`;
+    }
+    output.innerHTML = html;
+  } catch (error) {
+    output.innerHTML = `<div class="notice"><strong>Input error</strong>${error.message}</div>`;
+  }
+}
+
+function parsePolynomialInput(text) {
+  const values = String(text).trim().split(/[,\s]+/).filter(Boolean).map(Number);
+  if (!values.length || values.some(value => !Number.isFinite(value))) throw new Error("Enter numeric coefficients");
+  if (values.every(value => Math.abs(value) < 1e-14)) throw new Error("Polynomial cannot be all zero");
+  return values;
+}
+
+function runPolynomialOperation(operation) {
+  const output = document.querySelector("#polyResult");
+  try {
+    const coefficients = parsePolynomialInput(document.querySelector("#polyInput").value);
+    const point = Number(document.querySelector("#polyPoint").value);
+    const degree = coefficients.length - 1;
+    if (operation === "evaluate") {
+      if (!Number.isFinite(point)) throw new Error("Enter a numeric value");
+      let value = 0;
+      for (const coefficient of coefficients) value = value * point + coefficient;
+      output.innerHTML = `<div><span>p(${formatNumber(point)})</span><pre>${formatNumber(value, 6)}</pre></div>`;
+    } else if (operation === "divide") {
+      if (!Number.isFinite(point)) throw new Error("Enter a numeric value");
+      const division = syntheticDivision(coefficients, point);
+      output.innerHTML = `<div><span>p(x) = (x − ${formatNumber(point)}) · q(x) + r</span><pre>q(x) = ${polynomialText(division.quotient)}\nr = ${formatNumber(division.remainder, 6)}</pre></div>`;
+    } else if (operation === "relations") {
+      if (degree < 1) throw new Error("Polynomial must have degree at least 1");
+      const sum = -coefficients[1] / coefficients[0];
+      const product = ((degree % 2 ? -1 : 1) * coefficients[degree]) / coefficients[0];
+      output.innerHTML = `<div><span>Degree ${degree}</span><pre>${polynomialText(coefficients)}</pre></div><div><span>Vieta relations</span><pre>sum of roots = −a₁/a₀ = ${formatNumber(sum, 6)}\nproduct of roots = ${degree % 2 ? "−" : ""}aₙ/a₀ = ${formatNumber(product, 6)}</pre></div>`;
+    } else if (operation === "roots") {
+      if (degree < 1) throw new Error("Polynomial must have degree at least 1");
+      const roots = polynomialRoots(coefficients).sort((a, b) => (Math.abs(a.im) < 1e-6 ? 0 : 1) - (Math.abs(b.im) < 1e-6 ? 0 : 1) || a.re - b.re);
+      const list = roots.map((root, index) => `x${index + 1} = ${formatComplex(root, 6)}`).join("\n");
+      output.innerHTML = `<div><span>Roots (${roots.length})</span><pre>${list}</pre></div>`;
+    }
+  } catch (error) {
+    output.innerHTML = `<div class="notice"><strong>Input error</strong>${error.message}</div>`;
+  }
 }
 
 document.querySelector("#nav").addEventListener("click", event => {
